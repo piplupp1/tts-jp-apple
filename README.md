@@ -7,7 +7,7 @@
 - 完全离线运行，不需要 API Key，推理全部在 Metal GPU 上完成，统一内存占用约 2~3 GB
 - 自带 macOS launchd 管理脚本，可以作为开机自启的常驻服务
 
-> 本项目改造自 [kapi2800/qwen3-tts-apple-silicon](https://github.com/kapi2800/qwen3-tts-apple-silicon)，交互式终端应用 `main.py` 来自上游。在此基础上新增了 FastAPI 服务、Whisper STT、launchd 托管、批量生成脚本和音频后处理。上游同步方式见 [docs/UPSTREAM.md](docs/UPSTREAM.md)。
+> 本项目改造自 [kapi2800/qwen3-tts-apple-silicon](https://github.com/kapi2800/qwen3-tts-apple-silicon)，交互式终端应用 `main.py` 来自上游。在此基础上新增了 FastAPI 服务、Whisper STT、launchd 托管、批量生成脚本和音频后处理。上游同步方式见 [docs/runbooks/upstream-sync.md](docs/runbooks/upstream-sync.md)。
 
 ---
 
@@ -337,9 +337,11 @@ tts-jp-apple/
 ├── tools/swiftbar/       # 菜单栏状态与启停插件
 ├── AGENTS.md             # AI 编码助手的规则与文档路由（CLAUDE.md 引用它）
 ├── docs/
-│   ├── architecture.md   # 内部实现细节
-│   ├── agent-facts.md    # 环境踩坑记录
-│   └── UPSTREAM.md       # 上游版本跟进说明
+│   ├── README.md         # 文档索引与任务路由
+│   ├── common/           # 架构、索引与环境踩坑事实
+│   ├── features/         # 各功能当前真相
+│   ├── roles/            # 各技术层实现约束
+│   └── runbooks/         # 服务重载、开发门禁与上游同步流程
 ├── requirements.txt
 ├── models/               # MLX 模型权重（不纳入 git）
 ├── ref-audio/            # 参考音频（不纳入 git，自行放置）

@@ -10,7 +10,8 @@
 |---|---|---|
 | `origin` | `https://github.com/piplupp1/tts-jp-apple.git` | 自己的仓库，日常 push / pull 都用它 |
 | `upstream` | `https://github.com/kapi2800/qwen3-tts-apple-silicon.git` | 上游仓库，只用来 fetch（push 地址已禁用，防止误推） |
-| `main` | 改造后的代码 | 日常开发分支 |
+| `dev` | 改造后的日常开发分支 | 开发、测试、同步上游后先合入此分支验证 |
+| `main` | 仅记录已发布的提交 | 验证通过后再从 `dev` 合入发布 |
 | `upstream-main` | 跟踪 `upstream/main` | **只存放上游原版，不要在这个分支上改代码** |
 | tag `upstream-2026-05-02` | `f74e52e` | 第一次拉取的上游版本（2026-05-02，"Add Star History section to README"） |
 
@@ -45,21 +46,21 @@ git diff upstream-main upstream/main --stat
 git branch -f upstream-main upstream/main
 git tag upstream-YYYY-MM-DD upstream/main
 
-# 4) 切回 main，把上游更新合并进来（有冲突就手动解决后再提交）
-git checkout main
+# 4) 切回 dev，把上游更新合并进来（有冲突就手动解决、跑通验证后再提交）
+git checkout dev
 git merge upstream-main
 
-# 5) 推送到自己的仓库
-git push origin main upstream-main --tags
+# 5) 推送到自己的仓库（验证通过要发布时再合入 main）
+git push origin dev upstream-main --tags
 ```
 
 查看自己相对原版做了哪些改造：
 
 ```bash
-git diff upstream-2026-05-02 main --stat
+git diff upstream-2026-05-02 dev --stat
 ```
 
-> 合并前先把 `main` 上的改动提交掉。工作区有未提交的改动时遇到冲突，很难恢复。
+> 合并前先把 `dev` 上的改动提交掉。工作区有未提交的改动时遇到冲突，很难恢复。
 
 ---
 

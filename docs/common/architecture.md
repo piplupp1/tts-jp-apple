@@ -1,3 +1,9 @@
+---
+doc_type: common
+truth_mode: current-state
+status: active
+---
+
 # Architecture
 
 ## `speech_server.py`
@@ -6,7 +12,7 @@ FastAPI app, default `127.0.0.1:7790`. Config is module-level constants read fro
 
 ### Lifecycle
 
-- `lifespan`: patches the tokenizer loader, sets `mx.set_cache_limit(2 GB)` and `mx.set_wired_limit(WIRED_LIMIT_MB)` (default 3072; pins weights so macOS can't swap them out — see agent-facts), then applies `DEFAULT_TTS_ENABLED` (default on) / `DEFAULT_STT_ENABLED` (default off).
+- `lifespan`: patches the tokenizer loader, sets `mx.set_cache_limit(2 GB)` and `mx.set_wired_limit(WIRED_LIMIT_MB)` (default 3072; pins weights so macOS can't swap them out — see `docs/common/agent-facts.md`), then applies `DEFAULT_TTS_ENABLED` (default on) / `DEFAULT_STT_ENABLED` (default off).
 - Engine switches: `set_tts_enabled` / `set_stt_enabled`, exposed as `POST /v1/services/{tts|stt}/{on|off}`; state `TTS_STATE` / `STT_STATE` is `off | loading | on`, not persisted (restart → env defaults). `SERVICE_LOCK` serializes switching. TTS unload takes `MODEL_LOCK`; STT unload takes `STT_LOCK` (held during each transcription) and clears `mlx_whisper.transcribe.ModelHolder` (the library's own model cache; preload uses the same fp16 dtype). Both then `gc.collect()` + `mx.clear_cache()`.
 - TTS follows client heartbeats: `TTS_LAST_ACTIVE` is touched by `POST /v1/heartbeat`, `/v1/tts` (before and after), `tts/on` and each load. Heartbeat with TTS off calls `ensure_tts_loading` (one background `tts-loader` thread, returns at once) or loads inline with `?wait=true`. `/v1/tts` loads on demand via `set_tts_enabled(True)` (blocks on `SERVICE_LOCK` if a load is in progress). `_idle_watcher` (asyncio task, every 30 s) calls `unload_tts_if_idle` after `TTS_IDLE_UNLOAD_SECONDS` (default 120, 0 = never). Unload must call `qwen3_fast.reset()`: compiled rollouts close over the model and would otherwise keep ~2.7 GB alive. A reloaded model is wired again (the wired limit is process-wide); load failures are kept in `TTS_LAST_ERROR` (`tts_error` in status).
 - STT is on-demand: `_run_whisper` calls `set_stt_enabled(True)` when not loaded, then re-checks under `STT_LOCK` and retries if an unload slipped in. `_idle_watcher` calls `unload_stt_if_idle` after `STT_IDLE_UNLOAD_SECONDS` (default 120, 0 = never) since `STT_LAST_USED`. Lock order is always `SERVICE_LOCK` → `STT_LOCK`; never load while holding `STT_LOCK` (deadlock).

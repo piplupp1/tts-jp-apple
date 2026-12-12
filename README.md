@@ -206,6 +206,20 @@ STT 没有加载时，第一次请求会自动加载模型，所以会慢约 2 �
 { "segments": [ { "start": 0.12, "end": 2.45, "text": "こんにちは、今日もいい天気ですね。" } ] }
 ```
 
+### `/v1/lite/*` — 0.6B 双实例合成（可并发）
+
+`/v1/tts`、`/v1/tts/stream` 只用 1.7B。另外有一套 0.6B 接口：对外**只监听主端口 `7790`**，由主服务兼作网关分发请求；主服务启动时额外拉起 2 个 worker 子进程，各自加载 0.6B 模型，通过本机 Unix Domain Socket（`/tmp/speech-server-<uid>/lite-<pid>-<编号>.sock`）通信，不额外占用任何 TCP 端口。
+
+- `POST /v1/lite/tts`、`POST|GET /v1/lite/tts/stream`：参数和返回与 `/v1/tts`、`/v1/tts/stream` 相同，多一个响应头 `X-TTS-Worker`（处理请求的 worker 编号，如 `1`、`2`）。
+- `POST /v1/lite/heartbeat[?wait=true]`：同时给所有 worker 发心跳，保持它们处于已加载状态（`wait=true` 等到全部加载完）。
+- `GET /v1/lite/services`：每个 worker 的引擎状态，以及当前空闲的 worker 数（`free_workers`）。
+
+并发：每个 worker 同一时间只合成一条（同一进程里两个 MLX 任务并发会让 Metal 崩溃，所以用两个进程而不是一个进程两个模型）。请求按到达顺序排队，哪个 worker 先空出来就给哪个；排队超过 `SPEECH_SERVER_LITE_QUEUE_TIMEOUT` 秒返回 503。流式请求会占住 worker 直到流结束。实测（M5，16 GB）一条约 1.9 秒，两条并发约 2.8 秒完成（1.7B 两条要约 4.1 秒）：两个进程共用一块 GPU，并发时单条会变慢，总吞吐约为单 worker 的 1.4 倍。0.6B 单条只比 1.7B 快一点（1.9 秒对 2.0 秒），因为每个 token 的 code predictor 开销两者差不多。
+
+预热与常驻：worker 启动时就加载模型并编译生成图；空闲卸载和 1.7B 一样遵循 `SPEECH_SERVER_TTS_IDLE_UNLOAD_SECONDS`，客户端用 `/v1/lite/heartbeat` 保持预热。worker 挂掉时，请求会自动转给另一个 worker 并立刻重启挂掉的那个（另有每 30 秒一次巡检）。日志在 `logs/speech_server_lite_<编号>.log`。内存：每个 worker 约 2 GB，加上 1.7B，三个模型都加载时约占 7 GB。
+
+非默认模型的声纹缓存文件名带模型名（例如 `yuna_speaker_profile_Qwen3-TTS-12Hz-0.6B-Base-8bit.npz`），因为 0.6B 和 1.7B 的声纹向量维度不同（1024 对 2048），不能共用。
+
 ---
 
 ## 配置（环境变量）
@@ -218,6 +232,7 @@ STT 没有加载时，第一次请求会自动加载模型，所以会慢约 2 �
 | `SPEECH_SERVER_REF_AUDIO` | `ref-audio/yuna.wav` (或 `yuna_short_4s.wav`) | 默认参考音频 |
 | `SPEECH_SERVER_REF_TEXT` | 空 | 默认参考音频对应的文字 |
 | `SPEECH_SERVER_SPEAKER_PROFILE` | 空（自动查找 `<audio>_speaker_profile.npz`） | 预固化声纹向量文件路径（仅对默认参考音频生效） |
+| `SPEECH_SERVER_ZH_SPEAKER_PROFILE` | `ref-audio/yuna_zh_speaker_profile.npz`（若存在） | 中文合成（`lang_code=chinese/zh` 且未指定 `ref_audio`）时自动使用的中文声纹向量或参考音频 |
 | `SPEECH_SERVER_LANG` | `japanese` | 默认语言 |
 | `SPEECH_SERVER_TEMPERATURE` | `0.65` | 采样温度 |
 | `SPEECH_SERVER_TOP_P` | `0.95` | Top-P |
@@ -230,6 +245,9 @@ STT 没有加载时，第一次请求会自动加载模型，所以会慢约 2 �
 | `SPEECH_SERVER_TTS_IDLE_UNLOAD_SECONDS` | `120` | 多少秒没有心跳和 TTS 请求就卸载 TTS，`0` 表示常驻不卸载 |
 | `SPEECH_SERVER_STT_IDLE_UNLOAD_SECONDS` | `120` | STT 空闲多少秒后自动卸载，`0` 表示不卸载 |
 | `SPEECH_SERVER_FAST_TTS` | `1` | 使用编译优化的生成循环（`qwen3_fast.py`，音质不变，约快 15～20%），`0` 表示使用 mlx-audio 原版 |
+| `SPEECH_SERVER_LITE_MODEL` | `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit` | `/v1/lite/*` worker 使用的模型 |
+| `SPEECH_SERVER_LITE_WORKERS` | `2` | 后台 0.6B lite worker 进程数（通过本机 Unix Domain Socket 通信，不占 TCP 端口）；设为 `0` 表示不启用 `/v1/lite/*` |
+| `SPEECH_SERVER_LITE_QUEUE_TIMEOUT` | `60` | 所有 lite worker 都忙时，请求最多排队多少秒，超时返回 503 |
 | `SPEECH_SERVER_WIRED_LIMIT_MB` | `3072` | 把模型权重锁定在内存里，防止被系统换出（见下文），`0` 表示不锁定 |
 
 旧的 `YUNA_TTS_*` 同名变量仍然兼容。
@@ -335,7 +353,7 @@ tts-jp-apple/
 
 ## 实现要点与常见问题
 
-- **开头的“噗”声**：声码器第一帧会产生直流冲击。服务端对输出加了 20 ms 线性淡入，客户端不需要再处理。
+- **开头的“噗”声与句尾收音**：声码器第一帧会产生直流冲击；此外模型在短句或促音（`っ`）结尾后有时会紧贴最后一个元音立即触发结束符（EOS），导致听感上“匆匆结束”或播放器吃掉尾音。服务端对输出统一做了 20 ms 线性淡入、15 ms 线性淡出以及 160 ms 极低底噪（`±1/32767`）尾静音衬垫，并在采样阶段抑制了会导致短句文本特征过早耗尽的前导死静音循环，客户端不需要再额外处理。
 - **久未调用后第一次很慢**：内存紧张时，macOS 会把闲置进程的内存换出到交换区。MLX 默认不锁定模型内存，所以闲置的 TTS 权重（约 2.7 GB）会被换出，下一次调用要先把它读回来。实测这种情况要 6.5 秒，日志里空闲 1 小时以上后的第一次调用中位数是 13 秒（平时约 2 秒）。服务启动时会调用 `mx.set_wired_limit` 把模型锁定在内存里，从而避免这个问题。代价是这部分内存（TTS 约 2.7 GB；STT 加载期间另外约 2 GB）一直占着，不能被系统挪给其他程序。
 - **合成提速（`qwen3_fast.py`）**：每个 token 要跑 1 次主模型（约 16 ms，受内存带宽限制）和 15 次 code predictor 小模型（约 20 ms，主要是大量小 kernel 的开销）。`qwen3_fast.py` 用 `mx.compile` 把每个 token 的 15 步 code predictor 编译成一张计算图，并去掉了每步都清空 MLX 缓存的操作。权重、算法和采样都没变：同一个随机种子下，输出和 mlx-audio 原版逐位相同。20 假名的句子从约 1.8 秒降到约 1.5 秒。服务启动时会先预热约 2 秒，完成编译。升级 mlx / mlx-audio 后，需要运行 `.venv/bin/python scripts/check_fast_tts.py` 确认输出仍然逐位相同；如果不一致，先设置 `SPEECH_SERVER_FAST_TTS=0`。
 - **句子开头漏读（已修复）**：MLX 0.30.3 的 Metal `conv_transpose1d` 有个 bug：输出长度超过约 32768 时，开头那段结果会出错。声码器最后一层上采样输出的是 24 kHz 音频，所以所有长于约 1.36 秒的音频，开头都会变成静音或杂音，听起来像是“漏读了开头几个字”，和模型本身、文本写法都无关。`mlx_fixes.py` 把这个算子改成分块计算，结果和 CPU 一致，每次解码只多约 15 ms。升级 mlx 后需要运行 `.venv/bin/python scripts/check_mlx_fixes.py` 确认修复仍然有效。**修复前生成的音频，开头很可能已经受损**，需要的话请重新生成。

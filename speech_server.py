@@ -23,6 +23,7 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 import mlx.core as mx
 import numpy as np
 import soundfile as sf
@@ -69,13 +70,32 @@ DEFAULT_HOST = os.environ.get(
 DEFAULT_PORT = int(
     os.environ.get("SPEECH_SERVER_PORT", os.environ.get("YUNA_TTS_PORT", "7790"))
 )
+_BUILTIN_MODEL = os.path.join(BASE_DIR, "models", "Qwen3-TTS-12Hz-1.7B-Base-8bit")
 DEFAULT_MODEL = os.environ.get(
-    "SPEECH_SERVER_MODEL",
-    os.environ.get(
-        "YUNA_TTS_MODEL",
-        os.path.join(BASE_DIR, "models", "Qwen3-TTS-12Hz-1.7B-Base-8bit"),
-    ),
+    "SPEECH_SERVER_MODEL", os.environ.get("YUNA_TTS_MODEL", _BUILTIN_MODEL)
 )
+# Speaker-profile sidecars are per model (enc_dim differs: 1.7B 2048, 0.6B 1024), so a
+# non-default model writes <stem>_speaker_profile_<model>.npz instead of overwriting ours.
+PROFILE_TAG = "" if DEFAULT_MODEL == _BUILTIN_MODEL else "_" + os.path.basename(DEFAULT_MODEL.rstrip("/"))
+
+# Lite TTS: extra worker processes (each this same script over a private Unix domain
+# socket with the lite model) behind /v1/lite/*. Separate processes because two MLX
+# generations in one process crash Metal (see MLX_LOCK), so in-process instances could
+# only run one at a time; UDS avoids claiming extra TCP ports on localhost.
+LITE_MODEL = os.environ.get(
+    "SPEECH_SERVER_LITE_MODEL",
+    os.environ.get("YUNA_TTS_LITE_MODEL", "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit"),
+)
+LITE_WORKERS = max(
+    0,
+    int(os.environ.get("SPEECH_SERVER_LITE_WORKERS", os.environ.get("YUNA_TTS_LITE_WORKERS", "2"))),
+)
+LITE_QUEUE_TIMEOUT = float(
+    os.environ.get("SPEECH_SERVER_LITE_QUEUE_TIMEOUT", os.environ.get("YUNA_TTS_LITE_QUEUE_TIMEOUT", "60"))
+)
+LITE_WORKER_ID = os.environ.get("SPEECH_SERVER_LITE_WORKER", "")  # internal: set on spawned workers
+IS_LITE_WORKER = bool(LITE_WORKER_ID)
+WORKER_UDS = os.environ.get("SPEECH_SERVER_UDS", "")
 _yuna_long = os.path.join(BASE_DIR, "ref-audio", "yuna.wav")
 _yuna_short = os.path.join(BASE_DIR, "ref-audio", "yuna_short_4s.wav")
 _DEFAULT_REF_FALLBACK = _yuna_long if os.path.isfile(_yuna_long) else _yuna_short
@@ -90,6 +110,17 @@ DEFAULT_REF_AUDIO = os.environ.get(
 DEFAULT_SPEAKER_PROFILE = os.environ.get(
     "SPEECH_SERVER_SPEAKER_PROFILE",
     os.environ.get("YUNA_TTS_SPEAKER_PROFILE", None),
+)
+_yuna_zh_npz = os.path.join(BASE_DIR, "ref-audio", f"yuna_zh_speaker_profile{PROFILE_TAG}.npz")
+_yuna_zh_wav = os.path.join(BASE_DIR, "ref-audio", "yuna_zh.wav")
+_DEFAULT_ZH_PROFILE_FALLBACK = (
+    _yuna_zh_npz
+    if os.path.isfile(_yuna_zh_npz)
+    else (_yuna_zh_wav if os.path.isfile(_yuna_zh_wav) else None)
+)
+DEFAULT_ZH_SPEAKER_PROFILE = os.environ.get(
+    "SPEECH_SERVER_ZH_SPEAKER_PROFILE",
+    os.environ.get("YUNA_TTS_ZH_SPEAKER_PROFILE", _DEFAULT_ZH_PROFILE_FALLBACK),
 )
 DEFAULT_REF_TEXT = (
     os.environ.get(
@@ -174,7 +205,8 @@ def setup_logging():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    daily_log_file = os.path.join(LOG_DIR, "speech_server.log")
+    log_name = f"speech_server_lite_{LITE_WORKER_ID}.log" if IS_LITE_WORKER else "speech_server.log"
+    daily_log_file = os.path.join(LOG_DIR, log_name)
     file_handler = TimedRotatingFileHandler(
         filename=daily_log_file,
         when="midnight",
@@ -218,6 +250,16 @@ MODEL_LOAD_TIME = 0.0
 # Lock order is always SERVICE_LOCK -> STT_LOCK; never load while holding STT_LOCK.
 SERVICE_LOCK = threading.Lock()
 STT_LOCK = threading.Lock()
+
+# MLX/Metal is one GPU shared by both engines. Running a TTS generate and a Whisper
+# transcribe concurrently segfaults inside mlx::core::metal::CommandEncoder
+# (EXC_BAD_ACCESS; see ~/Library/Logs/DiagnosticReports/python3.13-*.ips) and takes
+# the whole process down, which is what the app sees as a dropped TTS connection.
+# Every MLX call — model load, warm-up, generate, transcribe, clear_cache — must hold
+# MLX_LOCK. It is reentrant so nested helpers can re-acquire it.
+# Lock order: SERVICE_LOCK -> MODEL_LOCK/STT_LOCK -> MLX_LOCK.
+# Never take MODEL_LOCK/STT_LOCK/SERVICE_LOCK while holding MLX_LOCK.
+MLX_LOCK = threading.RLock()
 TTS_STATE = "off"
 STT_STATE = "off"
 STT_LOAD_TIME = 0.0
@@ -272,15 +314,17 @@ def patch_transformers_tokenizer_loader():
 # 括号内含汉字、英文、数字时（如 "東京（羽田）発"、"午後（14時）"）不匹配，保留原样朗读。
 RUBY_PATTERN = re.compile(r"([\u4e00-\u9faf]+)[（\(]([ぁ-んァ-ヶー]+)[）\)]")
 
-# 句末波浪线（～ / 〜 / ~）只是语气符号，模型会把它念成 "nani"，朗读前去掉。
-# 只去掉后面紧跟句末标点、空白或文本结尾的波浪线；"10～20"、"月～金" 这类表示范围的保留。
-TRAILING_TILDE_PATTERN = re.compile(r"[～〜~]+(?=[。、！？!?…」』）)\s]|$)")
+# 词缀/句首/句末波浪线（～ / 〜 / ~）会被模型念成 "nani"，朗读前去掉。
+# 仅去掉起止位置、空白或标点旁边的波浪线；"10～20"、"月～金" 这类表示范围的保留。
+LEADING_TILDE_PATTERN = re.compile(r"(^|[\s「『（(【\[・、。！？!?])[～〜~]+")
+TRAILING_TILDE_PATTERN = re.compile(r"[～〜~]+(?=[。、！？!?…」』）)】\]\s]|$)")
 
 
 def normalize_tts_text(raw_text: str) -> str:
     normalized = RUBY_PATTERN.sub(r"\2", raw_text)
     if normalized != raw_text:
         logger.info(f"[TTS FURIGANA] {raw_text!r} -> {normalized!r}")
+    normalized = LEADING_TILDE_PATTERN.sub(r"\1", normalized)
     return TRAILING_TILDE_PATTERN.sub("", normalized).strip()
 
 
@@ -298,6 +342,32 @@ def _check_embed_shape(emb: mx.array, source: str):
         raise ValueError(f"speaker profile {source} has shape {tuple(emb.shape)}, current model expects {expected}")
 
 
+def _is_chinese_lang(lang_code: Optional[str]) -> bool:
+    if not lang_code:
+        return False
+    return lang_code.strip().lower() in ("chinese", "zh", "zh-cn", "zh_cn", "mandarin")
+
+
+def _select_default_ref_audio(
+    lang_code: Optional[str],
+    allow_vector: bool = True,
+) -> str:
+    if _is_chinese_lang(lang_code) and DEFAULT_ZH_SPEAKER_PROFILE:
+        zh_ref = DEFAULT_ZH_SPEAKER_PROFILE
+        if not os.path.isabs(zh_ref):
+            candidate = os.path.join(BASE_DIR, zh_ref)
+            if os.path.exists(candidate):
+                zh_ref = candidate
+        if zh_ref.endswith((".npy", ".npz")):
+            if allow_vector and os.path.isfile(zh_ref):
+                return zh_ref
+            if os.path.isfile(_yuna_zh_wav):
+                return _yuna_zh_wav
+        elif os.path.isfile(zh_ref):
+            return zh_ref
+    return DEFAULT_REF_AUDIO
+
+
 def _store_profile_cache(
     norm_ref: str,
     emb: mx.array,
@@ -305,10 +375,12 @@ def _store_profile_cache(
     audio_file: Optional[str] = None,
 ):
     """Store an embedding in SPEAKER_PROFILE_CACHE with metadata for freshness validation and true LRU eviction."""
-    # Enforce LRU eviction if cache size >= 16 (default ref audio is never evicted)
+    # Enforce LRU eviction if cache size >= 16 (default ref audio / zh profile are never evicted)
     if len(SPEAKER_PROFILE_CACHE) >= 16:
-        default_norm = os.path.abspath(DEFAULT_REF_AUDIO)
-        keys_to_evict = [k for k in SPEAKER_PROFILE_CACHE if k != default_norm]
+        pinned = {os.path.abspath(DEFAULT_REF_AUDIO)}
+        if DEFAULT_ZH_SPEAKER_PROFILE:
+            pinned.add(os.path.abspath(DEFAULT_ZH_SPEAKER_PROFILE))
+        keys_to_evict = [k for k in SPEAKER_PROFILE_CACHE if k not in pinned]
         for k in keys_to_evict[:8]:
             SPEAKER_PROFILE_CACHE.pop(k, None)
 
@@ -433,9 +505,9 @@ def _resolve_speaker_profile(ref_audio: Optional[str]) -> tuple[Optional[mx.arra
                 f"[SPEAKER PROFILE] SPEECH_SERVER_SPEAKER_PROFILE does not exist: {DEFAULT_SPEAKER_PROFILE}"
             )
 
-    # 4. Check sidecar profile (only *_speaker_profile.npz, which records model_id; old .npy sidecars are ignored)
+    # 4. Check sidecar profile (only *_speaker_profile[_<model>].npz, which records model_id; old .npy sidecars are ignored)
     stem, _ = os.path.splitext(ref_audio)
-    candidate = f"{stem}_speaker_profile.npz"
+    candidate = f"{stem}_speaker_profile{PROFILE_TAG}.npz"
     if os.path.isfile(candidate) and os.path.isfile(ref_audio):
         if os.path.getmtime(ref_audio) > os.path.getmtime(candidate):
             logger.info(f"[SPEAKER PROFILE] Audio {ref_audio} is newer than sidecar {candidate}. Re-extracting...")
@@ -483,7 +555,7 @@ def _resolve_speaker_profile(ref_audio: Optional[str]) -> tuple[Optional[mx.arra
             # Restrict sidecar writes: only save for DEFAULT_REF_AUDIO or files inside project's ref-audio/
             ref_dir = os.path.join(BASE_DIR, "ref-audio")
             if is_default or _is_path_in_dir(ref_audio, ref_dir):
-                sidecar_path = f"{stem}_speaker_profile.npz"
+                sidecar_path = candidate
                 try:
                     np.savez(
                         sidecar_path,
@@ -524,15 +596,20 @@ def synthesize_wav_bytes(req: TTSRequest) -> tuple[bytes, str, Optional[str], bo
     max_tokens = (
         req.max_tokens if req.max_tokens is not None else DEFAULT_MAX_TOKENS
     )
-    ref_audio = req.ref_audio if req.ref_audio is not None else DEFAULT_REF_AUDIO
-    if ref_audio and not os.path.isabs(ref_audio):
-        candidate = os.path.join(BASE_DIR, ref_audio)
-        if os.path.exists(candidate):
-            ref_audio = candidate
     ref_text = req.ref_text if req.ref_text is not None else DEFAULT_REF_TEXT
     if ref_text == "":
         ref_text = None
     lang_code = req.lang_code if req.lang_code is not None else DEFAULT_LANG
+    allow_default_vector = bool(FAST_TTS and "\n" not in normalized and not ref_text)
+    ref_audio = (
+        req.ref_audio
+        if req.ref_audio is not None
+        else _select_default_ref_audio(lang_code, allow_vector=allow_default_vector)
+    )
+    if ref_audio and not os.path.isabs(ref_audio):
+        candidate = os.path.join(BASE_DIR, ref_audio)
+        if os.path.exists(candidate):
+            ref_audio = candidate
 
     # Prevent autoregressive repetition on short texts/words
     if req.max_tokens is None and len(normalized) <= 20:
@@ -567,7 +644,7 @@ def synthesize_wav_bytes(req: TTSRequest) -> tuple[bytes, str, Optional[str], bo
     )
 
     try:
-        with MODEL_LOCK:
+        with MODEL_LOCK, MLX_LOCK:
             if MODEL is None:
                 raise RuntimeError("model not loaded")
 
@@ -633,6 +710,21 @@ def synthesize_wav_bytes(req: TTSRequest) -> tuple[bytes, str, Optional[str], bo
             fade_in = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
             audio[:fade_len] = audio[:fade_len] * fade_in
 
+        # 句尾平滑收尾与静音衬垫：防止模型在句尾辅音/元音刚结束时立即触发 EOS 导致听感上“匆匆结束”或播放器吃尾音
+        fade_out_len = min(len(audio), int(sample_rate * 0.015))
+        if fade_out_len > 0:
+            fade_out = np.linspace(1.0, 0.0, fade_out_len, dtype=np.float32)
+            audio[-fade_out_len:] = audio[-fade_out_len:] * fade_out
+
+        tail_samples = int(sample_rate * 0.16)
+        if tail_samples > 0:
+            tail_floor = np.float32(1.0 / 32767.0)
+            tail = np.empty(tail_samples, dtype=np.float32)
+            tail[0::2] = tail_floor
+            tail[1::2] = -tail_floor
+            audio = np.concatenate([audio, tail])
+            audio_dur = len(audio) / sample_rate
+
         buffer = io.BytesIO()
         sf.write(buffer, audio, sample_rate, format="WAV")
         wav_bytes = buffer.getvalue()
@@ -696,15 +788,19 @@ def stream_audio_generator(req: TTSRequest):
     max_tokens = (
         req.max_tokens if req.max_tokens is not None else DEFAULT_MAX_TOKENS
     )
-    ref_audio = req.ref_audio if req.ref_audio is not None else DEFAULT_REF_AUDIO
-    if ref_audio and not os.path.isabs(ref_audio):
-        candidate = os.path.join(BASE_DIR, ref_audio)
-        if os.path.exists(candidate):
-            ref_audio = candidate
     ref_text = req.ref_text if req.ref_text is not None else DEFAULT_REF_TEXT
     if ref_text == "":
         ref_text = None
     lang_code = req.lang_code if req.lang_code is not None else DEFAULT_LANG
+    ref_audio = (
+        req.ref_audio
+        if req.ref_audio is not None
+        else _select_default_ref_audio(lang_code, allow_vector=False)
+    )
+    if ref_audio and not os.path.isabs(ref_audio):
+        candidate = os.path.join(BASE_DIR, ref_audio)
+        if os.path.exists(candidate):
+            ref_audio = candidate
     streaming_interval = req.streaming_interval if req.streaming_interval is not None else 0.5
     audio_format = (req.format or "pcm").strip().lower()
 
@@ -734,7 +830,7 @@ def stream_audio_generator(req: TTSRequest):
         if audio_format == "wav":
             yield _make_wav_header(sample_rate=sample_rate)
 
-        with MODEL_LOCK:
+        with MODEL_LOCK, MLX_LOCK:
             if MODEL is None:
                 raise RuntimeError("model not loaded")
 
@@ -758,7 +854,7 @@ def stream_audio_generator(req: TTSRequest):
         while True:
             # Step the MLX generator under MODEL_LOCK so Metal operations are serialized,
             # but do NOT hold the lock during network socket yields!
-            with MODEL_LOCK:
+            with MODEL_LOCK, MLX_LOCK:
                 try:
                     result = next(gen)
                 except StopIteration:
@@ -788,6 +884,15 @@ def stream_audio_generator(req: TTSRequest):
             pcm_bytes = (pcm_data * 32767.0).astype(np.int16).tobytes()
             yield pcm_bytes
 
+        if total_samples > 0:
+            tail_samples = int(sample_rate * 0.16)
+            if tail_samples > 0:
+                tail = np.empty(tail_samples, dtype=np.int16)
+                tail[0::2] = 1
+                tail[1::2] = -1
+                total_samples += tail_samples
+                yield tail.tobytes()
+
         elapsed = time.time() - start_time
         total_dur = total_samples / sample_rate if sample_rate > 0 else 0.0
         rtf = elapsed / total_dur if total_dur > 0 else 0.0
@@ -803,7 +908,7 @@ def stream_audio_generator(req: TTSRequest):
     finally:
         if gen is not None:
             try:
-                with MODEL_LOCK:
+                with MODEL_LOCK, MLX_LOCK:
                     gen.close()
             except Exception:
                 pass
@@ -814,13 +919,16 @@ def stream_audio_generator(req: TTSRequest):
 def _release_mlx_memory():
     import gc
 
-    gc.collect()
-    try:
-        import mlx.core as mx
+    # clear_cache frees GPU buffers; it must not run while another thread is evaluating
+    # on the same Metal stream.
+    with MLX_LOCK:
+        gc.collect()
+        try:
+            import mlx.core as mx
 
-        mx.clear_cache()
-    except Exception:
-        pass
+            mx.clear_cache()
+        except Exception:
+            pass
 
 
 def _warm_up_tts():
@@ -829,8 +937,13 @@ def _warm_up_tts():
         return
     started = time.time()
     try:
-        with MODEL_LOCK:
+        with MODEL_LOCK, MLX_LOCK:
             speaker_embed, is_cached = _resolve_speaker_profile(DEFAULT_REF_AUDIO)
+            if DEFAULT_ZH_SPEAKER_PROFILE and os.path.isfile(DEFAULT_ZH_SPEAKER_PROFILE):
+                try:
+                    _resolve_speaker_profile(DEFAULT_ZH_SPEAKER_PROFILE)
+                except Exception as zh_exc:
+                    logger.warning(f"Failed pre-loading DEFAULT_ZH_SPEAKER_PROFILE: {zh_exc!r}")
             qwen3_fast.generate(
                 MODEL,
                 "こんにちは",
@@ -859,7 +972,7 @@ def touch_tts():
 def _unload_tts_locked():
     """Caller holds SERVICE_LOCK."""
     global MODEL, TTS_STATE
-    with MODEL_LOCK:  # waits for an in-flight synthesis to finish
+    with MODEL_LOCK, MLX_LOCK:  # waits for an in-flight synthesis to finish
         MODEL = None
         qwen3_fast.reset()
         SPEAKER_PROFILE_CACHE.clear()
@@ -875,7 +988,11 @@ def set_tts_enabled(enabled: bool):
             logger.info(f"Loading TTS model from: {DEFAULT_MODEL}")
             started = time.time()
             try:
-                model = load_model(DEFAULT_MODEL)
+                # Load under MLX_LOCK only: loading weights allocates GPU buffers and
+                # must not overlap a transcribe. MODEL_LOCK is deliberately not held here
+                # so a concurrent synthesis cannot deadlock against us.
+                with MLX_LOCK:
+                    model = load_model(DEFAULT_MODEL)
                 model.model_id = DEFAULT_MODEL
             except Exception as exc:
                 TTS_STATE = "off"
@@ -924,10 +1041,11 @@ def _unload_stt_locked():
     global STT_STATE
     from mlx_whisper.transcribe import ModelHolder
 
-    ModelHolder.model = None
-    ModelHolder.model_path = None
-    STT_STATE = "off"
-    _release_mlx_memory()
+    with MLX_LOCK:
+        ModelHolder.model = None
+        ModelHolder.model_path = None
+        STT_STATE = "off"
+        _release_mlx_memory()
 
 
 def set_stt_enabled(enabled: bool):
@@ -942,7 +1060,8 @@ def set_stt_enabled(enabled: bool):
             started = time.time()
             try:
                 # Same cache and dtype that mlx_whisper.transcribe() uses (fp16 default).
-                ModelHolder.get_model(DEFAULT_MLX_WHISPER_MODEL, mx.float16)
+                with MLX_LOCK:
+                    ModelHolder.get_model(DEFAULT_MLX_WHISPER_MODEL, mx.float16)
             except Exception:
                 STT_STATE = "off"
                 raise
@@ -964,10 +1083,70 @@ def unload_stt_if_idle():
             logger.info(f"Whisper model unloaded after {idle:.0f}s idle")
 
 
+LITE_SOCK_DIR = f"/tmp/speech-server-{os.getuid()}"
+LITE_PROCS: dict[int, Any] = {}  # wid -> subprocess.Popen
+LITE_SOCKS: dict[int, str] = {}  # wid -> unix domain socket path
+LITE_CLIENTS: dict[int, httpx.AsyncClient] = {}  # wid -> UDS httpx client
+LITE_FREE: "asyncio.Queue[int]" = asyncio.Queue()  # ids of idle workers; a request holds one
+
+
+def _cleanup_stale_lite_socks():
+    os.makedirs(LITE_SOCK_DIR, mode=0o700, exist_ok=True)
+    for name in os.listdir(LITE_SOCK_DIR):
+        if not (name.startswith("lite-") and name.endswith(".sock")):
+            continue
+        parts = name.split("-")
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[1])
+            os.kill(pid, 0)
+        except (ValueError, ProcessLookupError):
+            try:
+                os.unlink(os.path.join(LITE_SOCK_DIR, name))
+            except OSError:
+                pass
+        except PermissionError:
+            pass
+
+
+def _spawn_lite_worker(wid: int):
+    import subprocess
+
+    sock = LITE_SOCKS[wid]
+    try:
+        if os.path.exists(sock):
+            os.unlink(sock)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    for key in ("SPEECH_SERVER_SPEAKER_PROFILE", "YUNA_TTS_SPEAKER_PROFILE",
+                "SPEECH_SERVER_ZH_SPEAKER_PROFILE", "YUNA_TTS_ZH_SPEAKER_PROFILE"):
+        env.pop(key, None)  # those vectors belong to the main model (different enc_dim)
+    env.update(
+        SPEECH_SERVER_LITE_WORKER=str(wid),
+        SPEECH_SERVER_UDS=sock,
+        SPEECH_SERVER_MODEL=LITE_MODEL,
+        SPEECH_SERVER_TTS_ENABLED="1",  # preload + warm up at start, whatever the main default is
+        SPEECH_SERVER_STT_ENABLED="0",
+    )
+    LITE_PROCS[wid] = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__)],
+        env=env,
+        stdout=subprocess.DEVNULL,  # workers log to logs/speech_server_lite_<wid>.log
+        stderr=subprocess.DEVNULL,
+    )
+    logger.info(f"[LITE] spawned worker wid={wid} pid={LITE_PROCS[wid].pid} uds={sock} model={LITE_MODEL}")
+
+
 async def _idle_watcher():
     while True:
         await asyncio.sleep(30)
         now = time.monotonic()
+        for wid, proc in list(LITE_PROCS.items()):
+            if proc.poll() is not None:
+                logger.error(f"[LITE] worker {wid} exited with {proc.returncode}, respawning")
+                _spawn_lite_worker(wid)
         if (
             TTS_IDLE_UNLOAD_SECONDS > 0
             and TTS_STATE == "on"
@@ -1000,11 +1179,38 @@ async def lifespan(app: FastAPI):
             logger.info(f"MLX wired limit set to {WIRED_LIMIT_MB} MB")
     except Exception as exc:
         logger.warning(f"MLX memory limits not applied: {exc!r}")
+    if not IS_LITE_WORKER and LITE_WORKERS > 0:
+        _cleanup_stale_lite_socks()
+        main_pid = os.getpid()
+        for wid in range(1, LITE_WORKERS + 1):  # spawn first so workers load in parallel with the main model
+            sock = os.path.join(LITE_SOCK_DIR, f"lite-{main_pid}-{wid}.sock")
+            LITE_SOCKS[wid] = sock
+            LITE_CLIENTS[wid] = httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=sock),
+                timeout=httpx.Timeout(None, connect=5),
+            )
+            _spawn_lite_worker(wid)
+            LITE_FREE.put_nowait(wid)
     set_tts_enabled(DEFAULT_TTS_ENABLED)
     set_stt_enabled(DEFAULT_STT_ENABLED)
     watcher = asyncio.create_task(_idle_watcher())
     yield
     watcher.cancel()
+    for proc in LITE_PROCS.values():
+        proc.terminate()
+    for proc in LITE_PROCS.values():
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+    for client in LITE_CLIENTS.values():
+        await client.aclose()
+    for sock in LITE_SOCKS.values():
+        try:
+            if os.path.exists(sock):
+                os.unlink(sock)
+        except OSError:
+            pass
 
 
 app = FastAPI(
@@ -1096,6 +1302,7 @@ async def get_config():
         "ref_audio": DEFAULT_REF_AUDIO,
         "ref_text": DEFAULT_REF_TEXT,
         "speaker_profile": DEFAULT_SPEAKER_PROFILE,
+        "zh_speaker_profile": DEFAULT_ZH_SPEAKER_PROFILE,
         "speaker_profile_cached": bool(
             DEFAULT_REF_AUDIO in SPEAKER_PROFILE_CACHE
             or os.path.abspath(DEFAULT_REF_AUDIO) in SPEAKER_PROFILE_CACHE
@@ -1109,6 +1316,8 @@ async def get_config():
         # STT 固定走 MLX（CPU 版 openai-whisper 已禁用）
         "whisper_model": DEFAULT_MLX_WHISPER_MODEL,
         "whisper_backend": "mlx",
+        "lite_model": LITE_MODEL,
+        "lite_workers": LITE_WORKERS,
     }
 
 
@@ -1148,7 +1357,12 @@ def tts_stream(request: TTSRequest):
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"tts load failed: {exc}") from exc
 
-    ref_audio = request.ref_audio or DEFAULT_REF_AUDIO
+    lang_code = request.lang_code if request.lang_code is not None else DEFAULT_LANG
+    ref_audio = (
+        request.ref_audio
+        if request.ref_audio is not None
+        else _select_default_ref_audio(lang_code, allow_vector=False)
+    )
     if ref_audio and ref_audio.endswith((".npy", ".npz")):
         raise HTTPException(
             status_code=400,
@@ -1162,7 +1376,7 @@ def tts_stream(request: TTSRequest):
         "X-Sample-Rate": "24000",
         "X-Channels": "1",
         "X-Audio-Format": "pcm_s16le",
-        "X-TTS-Ref-Audio": request.ref_audio or DEFAULT_REF_AUDIO,
+        "X-TTS-Ref-Audio": ref_audio,
         "X-TTS-Ref-Text": urllib.parse.quote(request.ref_text or DEFAULT_REF_TEXT or ""),
     }
     try:
@@ -1201,6 +1415,95 @@ def tts_stream_get(
         lang_code=lang_code,
     )
     return tts_stream(req)
+
+
+def _require_lite():
+    if not LITE_PROCS:
+        raise HTTPException(status_code=404, detail="lite TTS is disabled (SPEECH_SERVER_LITE_WORKERS=0)")
+
+
+async def _lite_fanout(method: str, path: str, params) -> dict:
+    """Send the same call to every worker (not through the queue); errors are reported per worker."""
+    _require_lite()
+
+    async def one(wid):
+        try:
+            r = await LITE_CLIENTS[wid].request(method, f"http://lite{path}", params=params)
+            return str(wid), r.json()
+        except Exception as exc:
+            return str(wid), {"error": repr(exc)}
+
+    results = await asyncio.gather(*(one(w) for w in sorted(LITE_PROCS)))
+    return {"model": LITE_MODEL, "free_workers": LITE_FREE.qsize(), "workers": dict(results)}
+
+
+@app.get("/v1/lite/services")
+async def lite_services():
+    return await _lite_fanout("GET", "/v1/services", None)
+
+
+@app.post("/v1/lite/heartbeat")
+async def lite_heartbeat(request: Request):
+    """Keep every lite worker loaded (wait=true: until all are ready)."""
+    return await _lite_fanout("POST", "/v1/heartbeat", request.query_params)
+
+
+@app.api_route("/v1/lite/{path:path}", methods=["GET", "POST"])
+async def lite_proxy(path: str, request: Request):
+    """Forward /v1/lite/<path> to /v1/<path> on the first free worker.
+
+    Each worker generates one request at a time, so a request takes a worker for its
+    whole duration (stream included) and waits here, FIFO, until one is free.
+    """
+    _require_lite()
+    if path not in ("tts", "tts/stream"):
+        raise HTTPException(status_code=404, detail="lite supports /v1/lite/tts and /v1/lite/tts/stream")
+    body = await request.body()  # read before taking a worker, so a slow upload doesn't hold one
+    for attempt in range(len(LITE_PROCS)):
+        try:
+            wid = await asyncio.wait_for(LITE_FREE.get(), LITE_QUEUE_TIMEOUT)
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail=f"all lite workers busy for {LITE_QUEUE_TIMEOUT:.0f}s")
+        client = LITE_CLIENTS[wid]
+        try:
+            upstream = await client.send(
+                client.build_request(
+                    request.method,
+                    f"http://lite/v1/{path}",
+                    params=request.query_params,
+                    content=body,
+                    headers={"content-type": request.headers.get("content-type", "application/json")},
+                ),
+                stream=True,
+            )
+            break
+        except httpx.ConnectError as exc:  # worker dead or still starting: try the next one
+            if LITE_PROCS[wid].poll() is not None:
+                logger.error(f"[LITE] worker {wid} is down, respawning")
+                _spawn_lite_worker(wid)
+            LITE_FREE.put_nowait(wid)
+            if attempt == len(LITE_PROCS) - 1:
+                raise HTTPException(status_code=503, detail=f"no lite worker reachable: {exc!r}") from exc
+        except Exception as exc:
+            LITE_FREE.put_nowait(wid)
+            raise HTTPException(status_code=503, detail=f"lite worker {wid} failed: {exc!r}") from exc
+
+    async def relay():
+        try:
+            yield b""
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            LITE_FREE.put_nowait(wid)
+
+    stream = relay()
+    await anext(stream)  # start it now: a started generator's finally (worker release) runs even if the client drops early
+    headers = {
+        k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "transfer-encoding", "connection")
+    }
+    headers["X-TTS-Worker"] = str(wid)
+    return StreamingResponse(stream, status_code=upstream.status_code, headers=headers)
 
 
 # 注意：原先的 CPU 版 openai-whisper（`get_whisper_model` + `import whisper`）已整体移除，
@@ -1242,7 +1545,7 @@ def _run_whisper(tmp_path: str, language: Optional[str]) -> dict:
     while True:
         if STT_STATE != "on":
             set_stt_enabled(True)  # load on demand; outside STT_LOCK to keep lock order
-        with STT_LOCK:
+        with STT_LOCK, MLX_LOCK:
             if STT_STATE != "on":
                 continue  # unloaded between load and lock (idle/manual off); load again
             try:
@@ -1342,6 +1645,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--uds", default=WORKER_UDS or None)
     return parser.parse_args()
 
 
@@ -1349,4 +1653,9 @@ if __name__ == "__main__":
     args = parse_args()
     import uvicorn
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    if args.uds:
+        if os.path.exists(args.uds):
+            os.unlink(args.uds)
+        uvicorn.run(app, uds=args.uds, log_level="info")
+    else:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")

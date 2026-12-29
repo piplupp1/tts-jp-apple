@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import io
 import logging
+import math
 import os
 import re
 import struct
@@ -1529,7 +1530,7 @@ def _guess_audio_suffix(body: bytes) -> str:
     return ".bin"
 
 
-def _run_whisper(tmp_path: str, language: Optional[str]) -> dict:
+def _run_whisper(tmp_path: str, language: Optional[str], retry_loops: bool = False) -> dict:
     """只走 MLX（Apple Silicon 统一内存/GPU）做 STT，返回与 openai-whisper 同构的 result dict。
 
     CPU 版 openai-whisper 已**整体禁用**。实测同一首 4 分 36 秒的日语歌曲：
@@ -1538,10 +1539,14 @@ def _run_whisper(tmp_path: str, language: Optional[str]) -> dict:
       - MLX `large-v3-turbo`：冷启动 ~22s、热态 **10–13s**，锚点无错配。
     保留精度更低的 CPU 兜底，只会在 MLX 偶发失败时**静默产出劣质时间轴**，
     反而更难排查——因此直接让失败显性化（抛错，由调用方记 ERROR 并向后端返回失败）。
+
+    retry_loops=True 时使用 mlx-whisper 默认的温度回退：某段陷入重复（歌曲里常见
+    「340, 340, …」）时自动升温重解，代价是这类音频会慢几秒到十几秒。
     """
     global STT_LAST_USED
     import mlx_whisper
 
+    temperature = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0) if retry_loops else 0.0
     while True:
         if STT_STATE != "on":
             set_stt_enabled(True)  # load on demand; outside STT_LOCK to keep lock order
@@ -1555,7 +1560,7 @@ def _run_whisper(tmp_path: str, language: Optional[str]) -> dict:
                     language=language,
                     word_timestamps=True,
                     condition_on_previous_text=False,
-                    temperature=0.0,
+                    temperature=temperature,
                     verbose=False,
                 )
             finally:
@@ -1568,14 +1573,28 @@ def _run_whisper(tmp_path: str, language: Optional[str]) -> dict:
     return res
 
 
-def _do_transcribe(body: bytes, suffix: str, language: Optional[str] = "ja"):
+def _word_timings(words: list) -> list:
+    """词级时间转成接口格式；丢掉没有有效时间的词（NaN 不是合法 JSON）。"""
+    return [
+        {"start": round(float(w["start"]), 2), "end": round(float(w["end"]), 2), "text": str(w["word"])}
+        for w in words
+        if w.get("start") is not None
+        and w.get("end") is not None
+        and math.isfinite(w["start"])
+        and math.isfinite(w["end"])
+    ]
+
+
+def _do_transcribe(
+    body: bytes, suffix: str, language: Optional[str] = "ja", with_words: bool = False
+):
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(body)
         tmp_path = tmp.name
 
     t0 = time.time()
     try:
-        res = _run_whisper(tmp_path, language)
+        res = _run_whisper(tmp_path, language, retry_loops=with_words)
 
         raw_segments = []
         for s in res.get("segments", []):
@@ -1594,21 +1613,22 @@ def _do_transcribe(body: bytes, suffix: str, language: Optional[str] = "ja"):
                     end_val = float(last_w["end"])
             if end_val > start_val + 0.2:
                 raw_segments.append(
-                    (float(round(start_val, 2)), float(round(end_val, 2)), text_val)
+                    (float(round(start_val, 2)), float(round(end_val, 2)), text_val, words)
                 )
 
         raw_segments.sort(key=lambda x: x[0])
         segments = []
-        for start, end, text in raw_segments:
+        for start, end, text, words in raw_segments:
             if segments:
                 prev = segments[-1]
                 if abs(prev["start"] - start) < 0.5 and prev["text"] == text:
                     continue
                 if start < prev["start"]:
                     continue
-            segments.append(
-                {"start": float(start), "end": float(end), "text": str(text)}
-            )
+            segment = {"start": float(start), "end": float(end), "text": str(text)}
+            if with_words:
+                segment["words"] = _word_timings(words)
+            segments.append(segment)
 
         elapsed = time.time() - t0
         logger.info(
@@ -1630,12 +1650,14 @@ def _do_transcribe(body: bytes, suffix: str, language: Optional[str] = "ja"):
 
 @app.post("/v1/transcribe")
 @app.post("/v1/stt")
-async def transcribe(request: Request, language: Optional[str] = "ja"):
+async def transcribe(
+    request: Request, language: Optional[str] = "ja", words: bool = False
+):
     body = await request.body()
     if not body:
         raise HTTPException(status_code=400, detail="request body is empty")
     return await asyncio.to_thread(
-        _do_transcribe, body, _guess_audio_suffix(body), language
+        _do_transcribe, body, _guess_audio_suffix(body), language, words
     )
 
 

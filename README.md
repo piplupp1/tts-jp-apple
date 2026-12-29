@@ -199,7 +199,7 @@ with urllib.request.urlopen(req) as resp:
 
 STT 没有加载时，第一次请求会自动加载模型，所以会慢约 2 秒；之后的请求直接使用已加载的模型。
 
-- Query 参数：`language`（例如 `ja`、`zh`、`en`）
+- Query 参数：`language`（例如 `ja`、`zh`、`en`）；`words`（默认 `false`；`true` 时每段多返回 `words: [{start, end, text}]`，并在识别陷入重复时自动重试，适合歌曲，会慢一些）
 - 请求体：音频二进制（WAV / MP3 / M4A / OGG / FLAC / WebM）
 
 ```json
